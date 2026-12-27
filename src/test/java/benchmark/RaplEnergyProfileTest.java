@@ -1,0 +1,67 @@
+package benchmark;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.openjdk.jmh.results.Result;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Collection;
+import java.util.Map;
+import java.util.stream.Collectors;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class RaplEnergyProfileTest {
+
+    @Test
+    void computeEnergyJoulesHandlesNormalDeltaAndCounterWrapAround() {
+        assertEquals(2.5, RaplEnergyProfile.computeEnergyJoules(1_000_000L, 3_500_000L, 100_000_000L), 1e-9);
+        assertEquals(1.5, RaplEnergyProfile.computeEnergyJoules(99_000_000L, 500_000L, 100_000_000L), 1e-9);
+    }
+
+    @Test
+    void normalizeZoneNameMapsStandardDomains() {
+        assertEquals("PKG", RaplEnergyProfile.normalizeZoneName("package-0"));
+        assertEquals("DRAM", RaplEnergyProfile.normalizeZoneName("dram"));
+        assertEquals("CORE", RaplEnergyProfile.normalizeZoneName("core"));
+    }
+
+    @Test
+    void profilerReadsSimulatedRaplZonesAndReportsEnergyAndCpuMetrics(@TempDir Path tempDir) throws Exception {
+        Path pkgDir = Files.createDirectory(tempDir.resolve("intel-rapl:0"));
+        Files.writeString(pkgDir.resolve("name"), "package-0\n");
+        Files.writeString(pkgDir.resolve("energy_uj"), "10000000\n");
+        Files.writeString(pkgDir.resolve("max_energy_range_uj"), "100000000\n");
+
+        Path dramDir = Files.createDirectory(tempDir.resolve("intel-rapl:0:1"));
+        Files.writeString(dramDir.resolve("name"), "dram\n");
+        Files.writeString(dramDir.resolve("energy_uj"), "5000000\n");
+        Files.writeString(dramDir.resolve("max_energy_range_uj"), "50000000\n");
+
+        RaplEnergyProfile profiler = new RaplEnergyProfile(tempDir);
+        assertEquals(2, profiler.getDiscoveredZones().size());
+
+        profiler.beforeIteration(null, null);
+
+        // Symulacja zużycia energii: PKG +4.25 J, DRAM +1.20 J (z przepełnieniem licznika)
+        Files.writeString(pkgDir.resolve("energy_uj"), "14250000\n");
+        Files.writeString(dramDir.resolve("energy_uj"), "6200000\n");
+
+        Collection<? extends Result> results = profiler.afterIteration(null, null, null);
+        Map<String, Double> scores = results.stream()
+                .collect(Collectors.toMap(Result::getLabel, Result::getScore));
+
+        assertEquals(4.25, scores.get("RAPL_PKG_Energy"), 1e-6);
+        assertEquals(1.20, scores.get("RAPL_DRAM_Energy"), 1e-6);
+        assertTrue(scores.containsKey("CPU_Process_Time"), "Brak metryki CPU_Process_Time");
+        assertTrue(scores.containsKey("CPU_Usage_Percent"), "Brak metryki CPU_Usage_Percent");
+    }
+
+    @Test
+    void profilerHandlesMissingPowercapDirectoryGracefully(@TempDir Path tempDir) {
+        Path missing = tempDir.resolve("non-existent-powercap");
+        RaplEnergyProfile profiler = new RaplEnergyProfile(missing);
+        assertTrue(profiler.getDiscoveredZones().isEmpty());
+    }
+}

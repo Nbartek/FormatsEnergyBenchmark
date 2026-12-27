@@ -1,0 +1,11 @@
+<configuration>
+    <!-- Because SLF4J displays warring messages:
+SLF4J: Class path contains multiple SLF4J bindings.
+SLF4J: Found binding in [...
+SLF4J: Found binding in [...]
+SLF4J: See http://www.slf4j.org/codes.html#multiple_bindings for an explanation.
+SLF4J: Actual binding is of type [ch.qos.logback.classic.util.ContextSelectorStaticBinder]
+Those messages pounder tests
+    -->
+    <root level="OFF"/>
+</configuration>
