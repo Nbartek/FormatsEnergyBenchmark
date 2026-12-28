@@ -15,10 +15,12 @@ import java.lang.management.ManagementFactory;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class RaplEnergyProfile implements InternalProfiler {
 
     private static final Path DEFAULT_POWERCAP_DIR = Path.of("/sys/class/powercap");
+    private static volatile RaplEnergyProfile activeInstance;
 
     static class RaplZone {
         final String name; // np. "PKG", "DRAM", "CORE"
@@ -33,10 +35,16 @@ public class RaplEnergyProfile implements InternalProfiler {
     }
 
     private final List<RaplZone> zones = new ArrayList<>();
-    private final Map<String, Long> beforeReadings = new HashMap<>();
+    private final Map<String, Long> startReadings = new HashMap<>();
+    private final Map<String, Long> endReadings = new HashMap<>();
     private final OperatingSystemMXBean osBean;
-    private long cpuTimeBeforeNs = -1L;
-    private long wallTimeBeforeNs = -1L;
+    private final AtomicLong iterationInvocations = new AtomicLong(0L);
+
+    private long cpuTimeStartNs = -1L;
+    private long cpuTimeEndNs = -1L;
+    private long wallTimeStartNs = -1L;
+    private long wallTimeEndNs = -1L;
+    private volatile boolean windowEnded = false;
 
     public RaplEnergyProfile() {
         this(DEFAULT_POWERCAP_DIR);
@@ -95,7 +103,8 @@ public class RaplEnergyProfile implements InternalProfiler {
 
     static double computeEnergyJoules(long beforeUj, long afterUj, long maxEnergyRangeUj) {
         long diff = afterUj - beforeUj;
-        if (diff < 0) { // Obsługa przekręcenia licznika sprzętowego (wrap-around)
+        if (diff < 0 && maxEnergyRangeUj > 0 && maxEnergyRangeUj < Long.MAX_VALUE) {
+            // Obsługa przekręcenia licznika sprzętowego (wrap-around) osobno dla każdej domeny
             diff += maxEnergyRangeUj;
         }
         return diff / 1_000_000.0; // Konwersja z mikro-dżuli (uJ) na Dżule (J)
@@ -105,60 +114,123 @@ public class RaplEnergyProfile implements InternalProfiler {
         return Collections.unmodifiableList(zones);
     }
 
+    /**
+     * Wywoływane z {@code @Setup(Level.Iteration)} po zakończeniu GC i pauzy stabilizującej,
+     * aby okno pomiarowe RAPL/CPU obejmowało wyłącznie właściwą iterację benchmarku.
+     */
+    public static void markIterationStart() {
+        RaplEnergyProfile profiler = activeInstance;
+        if (profiler != null) {
+            profiler.captureStartSnapshot();
+        }
+    }
+
+    /**
+     * Rejestruje pojedyncze wykonanie operacji {@code @Benchmark} w bieżącej iteracji
+     * na potrzeby normalizacji energii i czasu CPU na jedno wywołanie (J/op, s/op).
+     */
+    public static void recordInvocation() {
+        RaplEnergyProfile profiler = activeInstance;
+        if (profiler != null) {
+            profiler.iterationInvocations.incrementAndGet();
+        }
+    }
+
+    /**
+     * Wywoływane z {@code @TearDown(Level.Iteration)} bezpośrednio po zakończeniu iteracji benchmarku.
+     */
+    public static void markIterationEnd() {
+        RaplEnergyProfile profiler = activeInstance;
+        if (profiler != null) {
+            profiler.captureEndSnapshot();
+        }
+    }
+
+    private void captureStartSnapshot() {
+        startReadings.clear();
+        endReadings.clear();
+        iterationInvocations.set(0L);
+        windowEnded = false;
+
+        for (RaplZone z : zones) {
+            try {
+                long val = Long.parseLong(Files.readString(z.energyPath).trim());
+                startReadings.put(z.energyPath.toString(), val);
+            } catch (IOException ignored) {
+            }
+        }
+
+        wallTimeStartNs = System.nanoTime();
+        cpuTimeStartNs = (osBean != null) ? osBean.getProcessCpuTime() : -1L;
+    }
+
+    private void captureEndSnapshot() {
+        wallTimeEndNs = System.nanoTime();
+        cpuTimeEndNs = (osBean != null) ? osBean.getProcessCpuTime() : -1L;
+
+        endReadings.clear();
+        for (RaplZone z : zones) {
+            try {
+                long val = Long.parseLong(Files.readString(z.energyPath).trim());
+                endReadings.put(z.energyPath.toString(), val);
+            } catch (IOException ignored) {
+            }
+        }
+
+        windowEnded = true;
+    }
+
     @Override
     public String getDescription() {
-        return "Intel RAPL Sysfs Energy (PKG/DRAM/CORE) & Process CPU Profiler";
+        return "Intel RAPL Sysfs Energy (PKG/DRAM/CORE) & Process CPU Profiler (per-iteration synchronized)";
     }
 
     @Override
     public void beforeIteration(BenchmarkParams benchmarkParams, IterationParams iterationParams) {
-        beforeReadings.clear();
-        for (RaplZone z : zones) {
-            try {
-                long val = Long.parseLong(Files.readString(z.energyPath).trim());
-                beforeReadings.put(z.energyPath.toString(), val);
-            } catch (IOException ignored) {
-            }
-        }
-
-        wallTimeBeforeNs = System.nanoTime();
-        cpuTimeBeforeNs = (osBean != null) ? osBean.getProcessCpuTime() : -1L;
+        activeInstance = this;
+        // Odczyt awaryjny (nadpisywany przez markIterationStart() w @Setup(Level.Iteration))
+        captureStartSnapshot();
     }
 
     @Override
     public Collection<? extends Result> afterIteration(BenchmarkParams benchmarkParams, IterationParams iterationParams, IterationResult result) {
-        List<Result> results = new ArrayList<>();
-        Map<String, Double> domainJoules = new LinkedHashMap<>();
+        try {
+            if (!windowEnded) {
+                captureEndSnapshot();
+            }
 
-        for (RaplZone z : zones) {
-            try {
-                long after = Long.parseLong(Files.readString(z.energyPath).trim());
-                Long before = beforeReadings.get(z.energyPath.toString());
-                if (before != null) {
+            long invocations = Math.max(1L, iterationInvocations.get());
+            List<Result> results = new ArrayList<>();
+            Map<String, Double> domainJoules = new LinkedHashMap<>();
+
+            for (RaplZone z : zones) {
+                String key = z.energyPath.toString();
+                Long before = startReadings.get(key);
+                Long after = endReadings.get(key);
+                if (before != null && after != null) {
                     double joules = computeEnergyJoules(before, after, z.maxEnergyRange);
                     domainJoules.merge(z.name, joules, Double::sum);
                 }
-            } catch (IOException ignored) {
             }
-        }
 
-        for (Map.Entry<String, Double> entry : domainJoules.entrySet()) {
-            results.add(new ScalarResult("RAPL_" + entry.getKey() + "_Energy", entry.getValue(), "Joules", AggregationPolicy.AVG));
-        }
+            for (Map.Entry<String, Double> entry : domainJoules.entrySet()) {
+                double joulesPerOp = entry.getValue() / invocations;
+                results.add(new ScalarResult("RAPL_" + entry.getKey() + "_Energy", joulesPerOp, "Joules/op", AggregationPolicy.AVG));
+            }
 
-        long wallDeltaNs = System.nanoTime() - wallTimeBeforeNs;
-        if (osBean != null && cpuTimeBeforeNs >= 0 && wallDeltaNs > 0) {
-            long cpuTimeAfterNs = osBean.getProcessCpuTime();
-            if (cpuTimeAfterNs >= cpuTimeBeforeNs) {
-                long cpuDeltaNs = cpuTimeAfterNs - cpuTimeBeforeNs;
-                double cpuSeconds = cpuDeltaNs / 1_000_000_000.0;
+            long wallDeltaNs = wallTimeEndNs - wallTimeStartNs;
+            if (osBean != null && cpuTimeStartNs >= 0 && cpuTimeEndNs >= cpuTimeStartNs && wallDeltaNs > 0) {
+                long cpuDeltaNs = cpuTimeEndNs - cpuTimeStartNs;
+                double cpuSecondsPerOp = (cpuDeltaNs / 1_000_000_000.0) / invocations;
                 int processors = Math.max(1, Runtime.getRuntime().availableProcessors());
                 double cpuUsagePercent = (cpuDeltaNs * 100.0) / (wallDeltaNs * (double) processors);
-                results.add(new ScalarResult("CPU_Process_Time", cpuSeconds, "s", AggregationPolicy.AVG));
+                results.add(new ScalarResult("CPU_Process_Time", cpuSecondsPerOp, "s/op", AggregationPolicy.AVG));
                 results.add(new ScalarResult("CPU_Usage_Percent", cpuUsagePercent, "%", AggregationPolicy.AVG));
             }
-        }
 
-        return results;
+            return results;
+        } finally {
+            activeInstance = null;
+        }
     }
 }

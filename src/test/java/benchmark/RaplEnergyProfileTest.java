@@ -44,7 +44,7 @@ class RaplEnergyProfileTest {
 
         profiler.beforeIteration(null, null);
 
-        // Symulacja zużycia energii: PKG +4.25 J, DRAM +1.20 J (z przepełnieniem licznika)
+        // Symulacja zużycia energii: PKG +4.25 J, DRAM +1.20 J
         Files.writeString(pkgDir.resolve("energy_uj"), "14250000\n");
         Files.writeString(dramDir.resolve("energy_uj"), "6200000\n");
 
@@ -56,6 +56,57 @@ class RaplEnergyProfileTest {
         assertEquals(1.20, scores.get("RAPL_DRAM_Energy"), 1e-6);
         assertTrue(scores.containsKey("CPU_Process_Time"), "Brak metryki CPU_Process_Time");
         assertTrue(scores.containsKey("CPU_Usage_Percent"), "Brak metryki CPU_Usage_Percent");
+    }
+
+    @Test
+    void profilerSynchronizesWithSetupTearDownWindowAndNormalizesByInvocations(@TempDir Path tempDir) throws Exception {
+        Path pkgDir = Files.createDirectory(tempDir.resolve("intel-rapl:0"));
+        Files.writeString(pkgDir.resolve("name"), "package-0\n");
+        Files.writeString(pkgDir.resolve("energy_uj"), "10000000\n");
+        Files.writeString(pkgDir.resolve("max_energy_range_uj"), "100000000\n");
+
+        Path dramDir = Files.createDirectory(tempDir.resolve("intel-rapl:0:1"));
+        Files.writeString(dramDir.resolve("name"), "dram\n");
+        Files.writeString(dramDir.resolve("energy_uj"), "5000000\n");
+        Files.writeString(dramDir.resolve("max_energy_range_uj"), "50000000\n");
+
+        RaplEnergyProfile profiler = new RaplEnergyProfile(tempDir);
+        profiler.beforeIteration(null, null);
+
+        // Narzut GC + Thread.sleep(500) PRZED oknem pomiarowym (+5.0 J PKG, +1.5 J DRAM) — musi zostać pominięty
+        Files.writeString(pkgDir.resolve("energy_uj"), "15000000\n");
+        Files.writeString(dramDir.resolve("energy_uj"), "6500000\n");
+
+        RaplEnergyProfile.markIterationStart();
+
+        // Właściwa iteracja: 4 wywołania operacji, łącznie +2.4 J PKG i +0.6 J DRAM
+        for (int i = 0; i < 4; i++) {
+            RaplEnergyProfile.recordInvocation();
+        }
+        Files.writeString(pkgDir.resolve("energy_uj"), "17400000\n");
+        Files.writeString(dramDir.resolve("energy_uj"), "7100000\n");
+
+        RaplEnergyProfile.markIterationEnd();
+
+        // Narzut PO zakończeniu iteracji (+3.0 J PKG, +0.9 J DRAM) — musi zostać pominięty
+        Files.writeString(pkgDir.resolve("energy_uj"), "20400000\n");
+        Files.writeString(dramDir.resolve("energy_uj"), "8000000\n");
+
+        Collection<? extends Result> results = profiler.afterIteration(null, null, null);
+        Map<String, Double> scores = results.stream()
+                .collect(Collectors.toMap(Result::getLabel, Result::getScore));
+
+        assertEquals(0.60, scores.get("RAPL_PKG_Energy"), 1e-6);
+        assertEquals(0.15, scores.get("RAPL_DRAM_Energy"), 1e-6);
+    }
+
+    @Test
+    void staticLifecycleHooksAreSafeWhenProfilerIsInactive() {
+        assertDoesNotThrow(() -> {
+            RaplEnergyProfile.markIterationStart();
+            RaplEnergyProfile.recordInvocation();
+            RaplEnergyProfile.markIterationEnd();
+        });
     }
 
     @Test
