@@ -66,10 +66,13 @@ Reprezentuje wiersz zbioru danych tabelarycznych z ustaloną kolejnością kolum
 ### 2.2. Generator danych — `generator.DatasetsGenerator`
 Plik: [DatasetsGenerator.java](file:///home/bartekmint/IdeaProjects/FormatsEnergyBenchmark/src/main/java/generator/DatasetsGenerator.java)
 
-Odpowiada za deterministyczne (`new Random(42)`) wygenerowanie identycznych danych we wszystkich 6 badanych wariantach:
+Odpowiada za deterministyczne (`new Random(42)`) wygenerowanie identycznych danych we wszystkich 6 badanych wariantach oraz umożliwia pełną parametryzację (pkt 14):
 
-- `main(String[] args)` — punkt wejścia uruchamiający generowanie zbiorów dla pełnego zakresu rozmiarów bazowych (`{10, 50, 100, 500, 1000}` MB).
-- `generateAll(int[] sizesInMB)` / `generateAll(File dataDir, int[] sizesInMB)` — tworzy tabelę wymiarów, generuje bazowy plik `data_<SIZE>MB_NONE.csv`, a następnie konwertuje go do pozostałych 5 wariantów (`GZIP.csv.gz`, `NONE.json`, `GZIP.json.gz`, `NONE.parquet`, `SNAPPY.parquet`). Pomija istniejące pliki.
+- `main(String[] args)` — bez argumentów generuje pełny zestaw bazowy (`{10, 50, 100, 500, 1000}` MB) w schemacie `DataRecord`. Obsługuje również parametry CLI:
+  - tryb bazowy: `--sizes=1,5,10,50,100,500,1000`, `--output-dir=...`
+  - tryb sparametryzowany: `--records=N` (lub `--size-mb=M`), `--columns=K`, `--types=long,string,double,int,boolean`, `--label=...`, `--seed=...`, `--output-dir=...`
+- `generateParameterizedDataset(GeneratorConfig config)` — dynamicznie buduje schemat Avro i generuje spójne pliki CSV / CSV.GZ / JSON (NDJSON) / JSON.GZ / Parquet (NONE & SNAPPY) dla zadanej liczby rekordów, liczby kolumn i typów danych (`LONG`, `INT`, `DOUBLE`, `BOOLEAN`, `STRING`).
+- `generateAll(int[] sizesInMB)` / `generateAll(File dataDir, int[] sizesInMB)` — tworzy tabelę wymiarów, generuje bazowy plik `data_<SIZE>MB_NONE.csv`, a następnie konwertuje go do pozostałych 5 wariantów. Pomija istniejące pliki.
 - `generateSampleDataset(File dataDir, String sizeLabel, long targetBytes)` — generuje mały zestaw testowy o zadanym rozmiarze w bajtach (wykorzystywane w testach jednostkowych).
 - `generateDimensionTable(...)` i `loadDimensionTable(...)` — tworzy i wczytuje do pamięci mapę `Map<Integer, String>` ze 100 działami (`departments.csv`) na potrzeby operacji join.
 - `createParquetWriter(...)` — tworzy `AvroParquetWriter` w oparciu o `org.apache.parquet.io.LocalOutputFile` (omija Hadoop `FileSystem` i działa poprawnie na JDK 25).
@@ -89,7 +92,7 @@ Definiuje trzy operacje analityczne odpowiadające profilom obciążenia z `desc
 #### Implementacje procesorów
 - **`CSVProcessor`** ([CSVProcessor.java](file:///home/bartekmint/IdeaProjects/FormatsEnergyBenchmark/src/main/java/processor/CSVProcessor.java)) — otwiera buforowany strumień (`64 KB`), opcjonalnie owinięty w `GZIPInputStream`, dekoduje wiersze przez Jackson `CsvMapper` (`MappingIterator`) i eksponuje je jako `Stream<DataRecord>`.
 - **`JSONProcessor`** ([JSONProcessor.java](file:///home/bartekmint/IdeaProjects/FormatsEnergyBenchmark/src/main/java/processor/JSONProcessor.java)) — analogiczne strumieniowe przetwarzanie plików JSON Lines (`.json` / `.json.gz`) przez `JsonMapper`.
-- **`ParquetProcessor`** ([ParquetProcessor.java](file:///home/bartekmint/IdeaProjects/FormatsEnergyBenchmark/src/main/java/processor/ParquetProcessor.java)) — wykorzystuje `AvroParquetReader` z `LocalInputFile`, `PlainParquetConfiguration` oraz `.withDataModel(GenericData.get())`. Dla każdej operacji definiuje minimalną projekcję kolumnową Avro (`FILTER_PROJECTION`, `AGGREGATE_PROJECTION`, `JOIN_PROJECTION`) w przestrzeni nazw `model`, dzięki czemu Parquet odczytuje z dysku tylko potrzebne kolumny. Kompresja (`NONE` vs `SNAPPY`) jest rozpoznawana automatycznie z metadanych pliku Parquet.
+- **`ParquetProcessor`** ([ParquetProcessor.java](file:///home/bartekmint/IdeaProjects/FormatsEnergyBenchmark/src/main/java/processor/ParquetProcessor.java)) — wykorzystuje `AvroParquetReader` z `LocalInputFile`, `PlainParquetConfiguration` oraz `.withDataModel(GenericData.get())`. Dla każdej operacji definiuje minimalną projekcję kolumnową Avro (**Projection Pushdown**: `FILTER_PROJECTION`, `AGGREGATE_PROJECTION`, `JOIN_PROJECTION`), a w `filterOperation()` przekazuje również predykat `FilterCompat.Filter` (**Predicate Pushdown**: `active == true && score > 500`) do czytnika Parquet. Kompresja (`NONE` vs `SNAPPY`) jest rozpoznawana automatycznie z metadanych pliku Parquet.
 
 > **Dlaczego zależności Hadoop widnieją w `pom.xml` na JDK 25?**  
 > Kod aplikacji nie używa Hadoop `FileSystem` ani `UserGroupInformation` (które powodują błędy na JDK 24/25) — wszystkie operacje dyskowe Parquet realizuje bezpośrednio przez `LocalInputFile`, `LocalOutputFile` i `PlainParquetConfiguration`. Artefakty `hadoop-common` oraz `hadoop-mapreduce-client-core` są wymagane na classpathie wyłącznie z powodu wewnętrznych sygnatur klas biblioteki `parquet-avro 1.15.2` (np. `ParquetReadOptions$Builder` referencjonujący `FileInputFormat`).
@@ -99,16 +102,12 @@ Definiuje trzy operacje analityczne odpowiadające profilom obciążenia z `desc
 ### 2.4. Profiler energii i CPU — `benchmark.RaplEnergyProfile`
 Plik: [RaplEnergyProfile.java](file:///home/bartekmint/IdeaProjects/FormatsEnergyBenchmark/src/main/java/benchmark/RaplEnergyProfile.java)
 
-Implementuje interfejs `org.openjdk.jmh.profile.InternalProfiler` i mierzy zużycie energii oraz obciążenie CPU w trakcie każdej iteracji pomiarowej JMH:
+Implementuje interfejs `org.openjdk.jmh.profile.InternalProfiler` i mierzy zużycie energii oraz obciążenie CPU w oknie ściśle zsynchronizowanym z iteracją JMH:
 
-- `discoverRaplZones(Path powercapBaseDir)` — skanuje katalog `/sys/class/powercap` w poszukiwaniu stref `intel-rapl:*`, normalizuje ich nazwy (`package*` → `PKG`, `dram` → `DRAM`, pozostałe np. `core` → `CORE`) oraz odczytuje `max_energy_range_uj`. Gdy pliki `energy_uj` nie są czytelne, wypisuje komunikat z instrukcją użycia `sudo chmod -R a+r /sys/class/powercap/intel-rapl/`.
-- `beforeIteration(...)` — zapisuje początkowe stany wszystkich liczników `energy_uj`, czas zegarowy (`System.nanoTime()`) oraz czas CPU procesu JVM (`OperatingSystemMXBean.getProcessCpuTime()`).
-- `afterIteration(...)` — oblicza różnice po zakończeniu iteracji (z obsługą przepełnienia licznika sprzętowego *wrap-around* w `computeEnergyJoules(...)`) i zwraca wyniki JMH (`ScalarResult` z `AggregationPolicy.AVG`):
-  - `RAPL_PKG_Energy` (`Joules`)
-  - `RAPL_DRAM_Energy` (`Joules`, gdy dostępna sprzętowo)
-  - `RAPL_CORE_Energy` (`Joules`, gdy dostępna sprzętowo)
-  - `CPU_Process_Time` (`s`)
-  - `CPU_Usage_Percent` (`%`)
+- `discoverRaplZones(Path powercapBaseDir)` — skanuje katalog `/sys/class/powercap` w poszukiwaniu stref `intel-rapl:*`, wybiera domeny po nazwie z pliku `name` (`package*` → `PKG`, `dram` → `DRAM`, pozostałe np. `core` → `CORE`) oraz odczytuje `max_energy_range_uj` osobno dla każdej strefy.
+- `markIterationStart()` / `markIterationEnd()` / `recordInvocation()` — wywoływane odpowiednio w `@Setup(Level.Iteration)` (już **po** `System.gc()` i `Thread.sleep(500)`), w metodach `@Benchmark` oraz w `@TearDown(Level.Iteration)`, dzięki czemu narzut GC i pauzy nie wchodzi do pomiaru, a energia i czas CPU są normalizowane na pojedyncze wywołanie operacji (`Joules/op`, `s/op`).
+- `afterIteration(...)` — oblicza różnice z obsługą przepełnienia licznika (*wrap-around*) osobno dla każdej domeny w `computeEnergyJoules(...)`, normalizuje przez liczbę wywołań i zwraca `ScalarResult` (`RAPL_PKG_Energy`, `RAPL_DRAM_Energy`, `RAPL_CORE_Energy`, `CPU_Process_Time`, `CPU_Usage_Percent` znormalizowane względem wszystkich wątków logicznych CPU).
+- Opcjonalny zapis surowych odczytów per iteracja (`-Drapl.rawCsv=<ścieżka>`) — poza oknem pomiarowym dopisuje surowe wartości każdej iteracji (czas, liczba wywołań, energia całkowita i per op, średnia moc `E/t`) do pliku CSV do analizy rozkładów.
 
 ---
 
@@ -116,16 +115,17 @@ Implementuje interfejs `org.openjdk.jmh.profile.InternalProfiler` i mierzy zuży
 Plik: [EnergyBenchmark.java](file:///home/bartekmint/IdeaProjects/FormatsEnergyBenchmark/src/main/java/benchmark/EnergyBenchmark.java)
 
 Konfiguruje i uruchamia eksperymenty w oparciu o JMH:
-- **Tryb pomiaru**: `Mode.SingleShotTime` (pełne jednorazowe przejście po pliku w jednostce `s/op`).
-- **Metodologia**: `@Warmup(iterations = 5)` + `@Measurement(iterations = 10)` + `@Fork(1)`.
+- **Tryb pomiaru**: `Mode.AverageTime` (`s/op`) — małe zbiory (10–100 MB) wykonują wiele wywołań w 1-sekundowej iteracji (stabilny odczyt RAPL w scenariuszu ciepłego page cache), duże zbiory (500–1000 MB) wykonują min. 1 pełne przejście na iterację.
+- **Metodologia**: `@Warmup(iterations = 5, time = 1s)` + `@Measurement(iterations = 10, time = 1s)` + `@Fork(1)`.
 - **Parametry JVM procesu potomnego**:
   - `-Xms4G -Xmx4G` (stały rozmiar sterty eliminujący narzut jej rozszerzania),
-  - `-javaagent:lib/joularjx.jar` (profilowanie energetyczne metod),
+  - `-javaagent:lib/joularjx.jar` (profilowanie pomocnicze na poziomie metod),
   - `--enable-native-access=ALL-UNNAMED` i `--sun-misc-unsafe-memory-access=allow` (zgodność ze Snappy i JMH na JDK 25).
 - **Cykl życia**:
   - `@Setup(Level.Trial)` — weryfikuje/dogenerowuje dane, ładuje `departments.csv` i tworzy odpowiedni `DataProcessor`.
-  - `@Setup(Level.Iteration)` — wywołuje `System.gc()` i pauzę `500 ms` dla ustabilizowania tła między iteracjami.
-- **Metody `@Benchmark`**: `filterIOIntensive`, `aggregateCPUIntensive`, `joinMixedProfile` (wszystkie przekazują wynik do `Blackhole`, zapobiegając eliminacji martwego kodu przez JIT).
+  - `@Setup(Level.Iteration)` — wywołuje `System.gc()`, pauzę `500 ms`, a następnie `RaplEnergyProfile.markIterationStart()`.
+  - `@TearDown(Level.Iteration)` — wywołuje `RaplEnergyProfile.markIterationEnd()`.
+- **Metody `@Benchmark`**: `filterIOIntensive`, `aggregateCPUIntensive`, `joinMixedProfile` (przekazują wynik do `Blackhole` i rejestrują wywołanie w `RaplEnergyProfile.recordInvocation()`).
 - **`main(String[] args)`**: konfiguruje `Runner` z profilerem `RaplEnergyProfile` i zapisuje wyniki zbiorcze do `benchmark_results.csv`.
 
 ---
@@ -143,11 +143,12 @@ Plik: [config.properties](file:///home/bartekmint/IdeaProjects/FormatsEnergyBenc
 Plik: [ResultsPlots.py](file:///home/bartekmint/IdeaProjects/FormatsEnergyBenchmark/src/main/ResultsPlots.py)
 
 Skrypt w Pythonie (`pandas`, `matplotlib`, `numpy`) przetwarzający `benchmark_results.csv`:
-- **Parsowanie danych JMH**: rozpoznaje formaty, kompresję (`NONE`, `GZIP`, `SNAPPY`), nazwy operacji oraz wszystkie dostępne metryki (`RAPL_*`, `Execution_Time`, `CPU_*`) wraz ze słupkami błędu (`Score Error (99.9%)`).
-- **Wykrywanie punktów przecięcia (`find_intersections`)**: dla każdej pary wariantów i każdego sąsiedniego przedziału rozmiarów danych wykrywa zmianę znaku różnicy i wyznacza punkt przecięcia metodą interpolacji liniowej.
+- **Automatyczna walidacja danych (`validate_benchmark_data`)**: weryfikuje przed generowaniem wykresów (1) energię ≥ 0, (2) `CORE ≤ PKG`, (3) monotoniczność energii względem rozmiaru, (4) `CV < 10%` (konfigurowalne), (5) wiarygodną moc średnią `E/t` (`[1, 300] W`) i zapisuje `validation_report.csv`.
+- **Wykrywanie istotnych punktów przecięcia (`find_significant_intersections`)**: wyłącznie na wykresach energii (`RAPL_*_Energy`), dla sensownych par (`wierszowy vs kolumnowy` lub `z kompresją vs bez`), ze zmianą znaku różnicy oraz `|Δ| > 2 SE` w obu sąsiednich punktach; szacowane interpolacją liniową.
 - **Wyjście**:
-  - wykresy porównawcze `plots/<prefix>_<metric>_<operation>.png` (300 DPI) z zaznaczonymi punktami przecięcia i etykietami rozmiaru `[MB]`,
-  - plik tabelaryczny `plots/summary_intersections.csv` z listą wszystkich wykrytych punktów przecięcia.
+  - wykresy porównawcze `plots/<prefix>_<metric>_<operation>.png` (300 DPI) na skali logarytmicznej osi X (10, 50, 100, 500, 1000 MB) z poprawną legendą linii przerywanych, opisem słupków błędu (`ci999`/`ci95`/`sd`/`se`), liczebnością próby `n`, udziałem DRAM (`RAPL_DRAM_Share`) oraz opcjonalnym trybem wartości względnych (`--relative`),
+  - `plots/summary_intersections.csv` — zestawienie istotnych punktów przecięcia,
+  - `plots/dataset_sizes.csv` — zestawienie rzeczywistych rozmiarów plików i stopni kompresji dla katalogu `datasets/`.
 
 ---
 

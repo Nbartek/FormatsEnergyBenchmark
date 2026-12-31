@@ -99,7 +99,15 @@ Zbiory danych trafiają do katalogu `datasets/`. Dla każdego rozmiaru bazowego 
 - **Z IntelliJ IDEA**: uruchom metodę `main` w klasie [DatasetsGenerator.java](file:///home/bartekmint/IdeaProjects/FormatsEnergyBenchmark/src/main/java/generator/DatasetsGenerator.java).
 - **Z terminala** (po zbudowaniu projektu):
   ```bash
+  # Domyślny zakres benchmarku (10, 50, 100, 500, 1000 MB, 10 kolumn DataRecord)
   java --enable-native-access=ALL-UNNAMED -cp target/benchmarks.jar generator.DatasetsGenerator
+
+  # Własne progi rozmiarów (np. z dodatkowymi punktami 1 MB i 5 MB)
+  java --enable-native-access=ALL-UNNAMED -cp target/benchmarks.jar generator.DatasetsGenerator --sizes=1,5,10,50,100,500,1000
+
+  # Tryb sparametryzowany: zadana liczba rekordów, kolumn i typów danych
+  java --enable-native-access=ALL-UNNAMED -cp target/benchmarks.jar generator.DatasetsGenerator \
+    --records=100000 --columns=12 --types=long,string,double,int,boolean --label=custom
   ```
 
 ### Pełny zakres rozmiarów eksperymentalnych
@@ -157,22 +165,26 @@ src/main/.venv/bin/pip install -r requirements.txt
 ### Uruchomienie skryptu generującego wykresy
 
 ```bash
-src/main/.venv/bin/python src/main/ResultsPlots.py
+src/main/.venv/bin/python src/main/ResultsPlots.py --forks 1
 ```
 
 Skrypt automatycznie:
-1. Wczytuje `benchmark_results.csv` z katalogu głównego projektu.
-2. Generuje wykresy PNG (300 DPI) w katalogu `plots/` dla każdej operacji i każdej wykrytej metryki (domeny RAPL `PKG`/`DRAM`/`CORE`, czas wykonania, użycie CPU) wraz ze słupkami błędów.
-3. Wyznacza i zaznacza na wykresach **punkty przecięcia** (*crossover points*) między wariantami oraz zapisuje ich zestawienie w `plots/summary_intersections.csv`.
+1. Wczytuje `benchmark_results.csv` z katalogu głównego projektu i wykonuje automatyczną walidację danych (`validation_report.csv`: energia ≥ 0, `CORE ≤ PKG`, monotoniczność, `CV < 10%`, moc średnia `E/t`).
+2. Generuje wykresy PNG (300 DPI) na skali logarytmicznej osi X w katalogu `plots/` dla każdej operacji i metryki (`PKG`, `DRAM`, `DRAM_Share`, `CORE`, czas wykonania, `CPU%`, czas CPU) wraz z opisem słupków błędu i liczebności próby `n`.
+3. Wyznacza i zaznacza na wykresach energii **statystycznie istotne punkty przecięcia** (`|Δ| > 2 SE`, zmiana znaku, sensowne pary) oraz zapisuje je w `plots/summary_intersections.csv`.
+4. Zestawia rzeczywiste rozmiary plików i stopnie kompresji z katalogu `datasets/` w `plots/dataset_sizes.csv`.
 
 ### Opcjonalne parametry skryptu
 
 ```bash
-# Własny plik wejściowy, katalog wyjściowy oraz ukrycie słupków błędu
+# Własny plik wejściowy, katalog wyjściowy, słupki ±1 SD oraz tryb wartości względnych względem CSV (NONE)
 src/main/.venv/bin/python src/main/ResultsPlots.py \
   --input benchmark_results.csv \
   --output-dir plots \
-  --no-error-bars
+  --forks 1 \
+  --error-bars sd \
+  --datasets-dir datasets \
+  --relative
 ```
 
 ---

@@ -17,7 +17,12 @@ import org.apache.parquet.io.LocalOutputFile;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
 import java.util.zip.GZIPOutputStream;
@@ -28,10 +33,255 @@ public class DatasetsGenerator {
     private static final String[] REGIONS = {"EU-CENTRAL", "US-EAST", "US-WEST", "AP-SOUTH", "SA-EAST"};
     private static final File DEFAULT_DATA_DIR = new File("datasets");
 
+    public enum ColumnType {
+        LONG, INT, DOUBLE, BOOLEAN, STRING;
+
+        public static ColumnType parse(String raw) {
+            return switch (raw.trim().toUpperCase(Locale.ROOT)) {
+                case "LONG", "INT64" -> LONG;
+                case "INT", "INTEGER", "INT32" -> INT;
+                case "DOUBLE", "FLOAT64", "FLOAT" -> DOUBLE;
+                case "BOOL", "BOOLEAN" -> BOOLEAN;
+                case "STRING", "STR", "TEXT" -> STRING;
+                default -> throw new IllegalArgumentException("Nieobsługiwany typ kolumny: " + raw
+                        + " (dozwolone: long, int, double, boolean, string)");
+            };
+        }
+    }
+
+    public record GeneratorConfig(
+            File dataDir,
+            String sizeLabel,
+            long targetRecords,
+            long targetBytes,
+            int columnCount,
+            List<ColumnType> columnTypes,
+            long seed
+    ) {
+        public GeneratorConfig {
+            if (dataDir == null) {
+                dataDir = DEFAULT_DATA_DIR;
+            }
+            if (sizeLabel == null || sizeLabel.isBlank()) {
+                sizeLabel = targetRecords > 0 ? (targetRecords + "rows") : ((targetBytes / (1024L * 1024L)) + "MB");
+            }
+            if (targetRecords <= 0 && targetBytes <= 0) {
+                throw new IllegalArgumentException("Wymagane targetRecords > 0 lub targetBytes > 0");
+            }
+            if (columnCount < 1) {
+                throw new IllegalArgumentException("Liczba kolumn musi być >= 1 (otrzymano: " + columnCount + ")");
+            }
+            if (columnTypes == null || columnTypes.isEmpty()) {
+                columnTypes = List.of(ColumnType.LONG, ColumnType.STRING, ColumnType.DOUBLE, ColumnType.INT, ColumnType.BOOLEAN);
+            } else {
+                columnTypes = List.copyOf(columnTypes);
+            }
+        }
+    }
+
     public static void main(String[] args) throws Exception {
-        // Pełny zakres rozmiarów z opisu projektu (w MB):
-        int[] sizesInMB = {10, 50, 100, 500, 1000};
-        generateAll(sizesInMB);
+        if (args == null || args.length == 0) {
+            // Pełny zakres rozmiarów z opisu projektu (w MB):
+            int[] sizesInMB = {10, 50, 100, 500, 1000};
+            generateAll(sizesInMB);
+            return;
+        }
+
+        File outputDir = DEFAULT_DATA_DIR;
+        int[] sizesInMB = null;
+        long records = 0L;
+        long sizeMbCustom = 0L;
+        int columns = -1;
+        List<ColumnType> types = null;
+        String label = null;
+        long seed = 42L;
+
+        for (String arg : args) {
+            if (arg.equals("--help") || arg.equals("-h")) {
+                printUsage();
+                return;
+            } else if (arg.startsWith("--sizes=")) {
+                sizesInMB = Arrays.stream(arg.substring("--sizes=".length()).split(","))
+                        .map(String::trim)
+                        .filter(s -> !s.isEmpty())
+                        .mapToInt(Integer::parseInt)
+                        .toArray();
+            } else if (arg.startsWith("--records=")) {
+                records = Long.parseLong(arg.substring("--records=".length()).trim());
+            } else if (arg.startsWith("--size-mb=")) {
+                sizeMbCustom = Long.parseLong(arg.substring("--size-mb=".length()).trim());
+            } else if (arg.startsWith("--columns=")) {
+                columns = Integer.parseInt(arg.substring("--columns=".length()).trim());
+            } else if (arg.startsWith("--types=")) {
+                types = Arrays.stream(arg.substring("--types=".length()).split(","))
+                        .map(String::trim)
+                        .filter(s -> !s.isEmpty())
+                        .map(ColumnType::parse)
+                        .toList();
+            } else if (arg.startsWith("--output-dir=")) {
+                outputDir = new File(arg.substring("--output-dir=".length()).trim());
+            } else if (arg.startsWith("--label=")) {
+                label = arg.substring("--label=".length()).trim();
+            } else if (arg.startsWith("--seed=")) {
+                seed = Long.parseLong(arg.substring("--seed=".length()).trim());
+            } else {
+                throw new IllegalArgumentException("Nieznany parametr: " + arg + " (użyj --help)");
+            }
+        }
+
+        boolean customSchemaRequested = records > 0 || sizeMbCustom > 0 || columns > 0 || (types != null && !types.isEmpty());
+        if (customSchemaRequested) {
+            int effectiveColumns = columns > 0 ? columns : (types != null && !types.isEmpty() ? types.size() : 10);
+            long targetBytes = sizeMbCustom > 0 ? sizeMbCustom * 1024L * 1024L : 0L;
+            long targetRecords = records > 0 ? records : (targetBytes == 0L ? 10_000L : 0L);
+            String effectiveLabel = (label != null && !label.isBlank())
+                    ? label
+                    : (targetRecords > 0
+                        ? targetRecords + "rows_" + effectiveColumns + "cols"
+                        : sizeMbCustom + "MB_" + effectiveColumns + "cols");
+            GeneratorConfig cfg = new GeneratorConfig(
+                    outputDir, effectiveLabel, targetRecords, targetBytes, effectiveColumns, types, seed
+            );
+            generateParameterizedDataset(cfg);
+        } else {
+            int[] targetSizes = (sizesInMB != null && sizesInMB.length > 0)
+                    ? sizesInMB
+                    : new int[]{10, 50, 100, 500, 1000};
+            generateAll(outputDir, targetSizes);
+        }
+    }
+
+    private static void printUsage() {
+        System.out.println("""
+                DatasetsGenerator — generator zbiorów danych tabelarycznych (CSV, JSON, Parquet + GZIP/Snappy)
+
+                Tryb 1 (domyślny schemat DataRecord 10 kolumn pod EnergyBenchmark):
+                  java -cp target/benchmarks.jar generator.DatasetsGenerator [--sizes=10,50,100,500,1000] [--output-dir=datasets]
+
+                Tryb 2 (sparametryzowany — liczba rekordów, liczba kolumn, typy danych):
+                  java -cp target/benchmarks.jar generator.DatasetsGenerator \\
+                    --records=100000 --columns=12 --types=long,string,double,int,boolean \\
+                    [--size-mb=50] [--label=custom] [--seed=42] [--output-dir=datasets]
+
+                Dozwolone typy w --types: long, int, double, boolean, string.
+                """);
+    }
+
+    public static void generateParameterizedDataset(GeneratorConfig config) throws Exception {
+        File dataDir = config.dataDir();
+        if (!dataDir.exists()) {
+            dataDir.mkdirs();
+        }
+
+        List<ColumnType> resolvedTypes = new ArrayList<>(config.columnCount());
+        for (int i = 0; i < config.columnCount(); i++) {
+            resolvedTypes.add(config.columnTypes().get(i % config.columnTypes().size()));
+        }
+
+        List<String> colNames = new ArrayList<>(config.columnCount());
+        Schema avroSchema = buildDynamicAvroSchema(resolvedTypes, colNames);
+
+        String label = config.sizeLabel();
+        File csvNone = new File(dataDir, "data_" + label + "_NONE.csv");
+        File csvGz = new File(dataDir, "data_" + label + "_GZIP.csv.gz");
+        File jsonNone = new File(dataDir, "data_" + label + "_NONE.json");
+        File jsonGz = new File(dataDir, "data_" + label + "_GZIP.json.gz");
+        File parquetNone = new File(dataDir, "data_" + label + "_NONE.parquet");
+        File parquetSnappy = new File(dataDir, "data_" + label + "_SNAPPY.parquet");
+
+        JsonMapper jsonMapper = new JsonMapper();
+        Random rand = new Random(config.seed());
+
+        long rowsWritten = 0L;
+        long csvBytes = 0L;
+
+        try (
+                BufferedWriter csvWriter = Files.newBufferedWriter(csvNone.toPath(), StandardCharsets.UTF_8);
+                BufferedWriter csvGzWriter = new BufferedWriter(new OutputStreamWriter(new GZIPOutputStream(new FileOutputStream(csvGz)), StandardCharsets.UTF_8));
+                BufferedWriter jsonWriter = Files.newBufferedWriter(jsonNone.toPath(), StandardCharsets.UTF_8);
+                BufferedWriter jsonGzWriter = new BufferedWriter(new OutputStreamWriter(new GZIPOutputStream(new FileOutputStream(jsonGz)), StandardCharsets.UTF_8));
+                ParquetWriter<GenericRecord> pwNone = createParquetWriter(parquetNone, avroSchema, CompressionCodecName.UNCOMPRESSED);
+                ParquetWriter<GenericRecord> pwSnappy = createParquetWriter(parquetSnappy, avroSchema, CompressionCodecName.SNAPPY)
+        ) {
+            while (shouldContinue(rowsWritten, csvBytes, config)) {
+                rowsWritten++;
+                StringBuilder csvLine = new StringBuilder();
+                Map<String, Object> jsonRow = new LinkedHashMap<>(config.columnCount());
+                GenericRecord avroRec = new GenericData.Record(avroSchema);
+
+                for (int c = 0; c < config.columnCount(); c++) {
+                    String colName = colNames.get(c);
+                    ColumnType colType = resolvedTypes.get(c);
+                    Object val = generateTypedValue(colType, rowsWritten, c, rand);
+
+                    if (c > 0) {
+                        csvLine.append(',');
+                    }
+                    csvLine.append(val);
+                    jsonRow.put(colName, val);
+                    avroRec.put(colName, val);
+                }
+
+                String csvStr = csvLine.toString();
+                csvWriter.write(csvStr);
+                csvWriter.newLine();
+                csvGzWriter.write(csvStr);
+                csvGzWriter.newLine();
+                csvBytes += csvStr.getBytes(StandardCharsets.UTF_8).length + 1L;
+
+                String jsonStr = jsonMapper.writeValueAsString(jsonRow);
+                jsonWriter.write(jsonStr);
+                jsonWriter.newLine();
+                jsonGzWriter.write(jsonStr);
+                jsonGzWriter.newLine();
+
+                pwNone.write(avroRec);
+                pwSnappy.write(avroRec);
+            }
+        }
+        System.out.println("=== Wygenerowano sparametryzowany zbiór '" + label + "': rekordy=" + rowsWritten
+                + ", kolumny=" + config.columnCount() + ", typy=" + resolvedTypes + " ===");
+    }
+
+    private static boolean shouldContinue(long rowsWritten, long csvBytes, GeneratorConfig config) {
+        if (config.targetRecords() > 0 && config.targetBytes() > 0) {
+            return rowsWritten < config.targetRecords() && csvBytes < config.targetBytes();
+        }
+        if (config.targetRecords() > 0) {
+            return rowsWritten < config.targetRecords();
+        }
+        return csvBytes < config.targetBytes();
+    }
+
+    private static Schema buildDynamicAvroSchema(List<ColumnType> types, List<String> colNamesOut) {
+        List<Schema.Field> fields = new ArrayList<>(types.size());
+        for (int i = 0; i < types.size(); i++) {
+            String name = "col_" + i;
+            colNamesOut.add(name);
+            Schema.Type avroType = switch (types.get(i)) {
+                case LONG -> Schema.Type.LONG;
+                case INT -> Schema.Type.INT;
+                case DOUBLE -> Schema.Type.DOUBLE;
+                case BOOLEAN -> Schema.Type.BOOLEAN;
+                case STRING -> Schema.Type.STRING;
+            };
+            fields.add(new Schema.Field(name, Schema.create(avroType), null, (Object) null));
+        }
+        Schema record = Schema.createRecord("ParameterizedRecord", null, "model", false);
+        record.setFields(fields);
+        return record;
+    }
+
+    private static Object generateTypedValue(ColumnType type, long rowId, int colIndex, Random rand) {
+        return switch (type) {
+            case LONG -> colIndex == 0 ? rowId : (1700000000000L + rand.nextInt(10_000_000));
+            case INT -> rand.nextInt(1000);
+            case DOUBLE -> Math.round(rand.nextDouble() * 10000.0) / 100.0;
+            case BOOLEAN -> rand.nextBoolean();
+            case STRING -> (colIndex % 2 == 0)
+                    ? CATEGORIES[rand.nextInt(CATEGORIES.length)]
+                    : "Payload_Col" + colIndex + "_" + rand.nextInt(99999);
+        };
     }
 
     public static void generateAll(int[] sizesInMB) throws Exception {

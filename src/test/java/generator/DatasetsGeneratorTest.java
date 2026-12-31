@@ -47,4 +47,42 @@ class DatasetsGeneratorTest {
             assertTrue(f.length() > 0, "Plik nie powinien być pusty: " + name);
         }
     }
+
+    @Test
+    void generateParameterizedDatasetRespectsRecordCountColumnsAndTypes(@TempDir Path tempDir) throws Exception {
+        File dir = tempDir.toFile();
+        DatasetsGenerator.GeneratorConfig cfg = new DatasetsGenerator.GeneratorConfig(
+                dir,
+                "CUSTOM",
+                25L,
+                0L,
+                6,
+                List.of(
+                        DatasetsGenerator.ColumnType.LONG,
+                        DatasetsGenerator.ColumnType.STRING,
+                        DatasetsGenerator.ColumnType.DOUBLE,
+                        DatasetsGenerator.ColumnType.INT,
+                        DatasetsGenerator.ColumnType.BOOLEAN
+                ),
+                123L
+        );
+
+        DatasetsGenerator.generateParameterizedDataset(cfg);
+
+        File csvFile = new File(dir, "data_CUSTOM_NONE.csv");
+        File jsonFile = new File(dir, "data_CUSTOM_NONE.json");
+        File parquetFile = new File(dir, "data_CUSTOM_SNAPPY.parquet");
+
+        assertTrue(csvFile.exists() && csvFile.length() > 0);
+        assertTrue(jsonFile.exists() && jsonFile.length() > 0);
+        assertTrue(parquetFile.exists() && parquetFile.length() > 0);
+
+        List<String> csvLines = java.nio.file.Files.readAllLines(csvFile.toPath());
+        assertEquals(25, csvLines.size(), "Oczekiwano dokładnie 25 rekordów w CSV");
+        assertEquals(6, csvLines.get(0).split(",").length, "Oczekiwano dokładnie 6 kolumn w CSV");
+
+        List<String> jsonLines = java.nio.file.Files.readAllLines(jsonFile.toPath());
+        assertEquals(25, jsonLines.size(), "Oczekiwano dokładnie 25 rekordów w NDJSON");
+        assertTrue(jsonLines.get(0).contains("\"col_5\""), "Oczekiwano 6. kolumny col_5 w JSON");
+    }
 }

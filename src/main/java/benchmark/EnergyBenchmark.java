@@ -21,7 +21,7 @@ import java.util.concurrent.TimeUnit;
 @OutputTimeUnit(TimeUnit.SECONDS)
 @Warmup(iterations = 5, time = 1, timeUnit = TimeUnit.SECONDS)       // Zgodnie z metodologią: min. 5 iteracji rozgrzewki JIT
 @Measurement(iterations = 10, time = 1, timeUnit = TimeUnit.SECONDS) // Zgodnie z metodologią: min. 10 iteracji pomiarowych (min. 1 s/iter)
-@Fork(value = 1, jvmArgsAppend = {
+@Fork(value = 1, jvmArgs = {
         "-Xms4G", "-Xmx4G", // Stały rozmiar sterty by zminimalizować wpływ skalowania pamięci
         "-javaagent:lib/joularjx.jar", // Podpięcie agenta JoularJX w procesie potomnym (pomocniczo)
         "--enable-native-access=ALL-UNNAMED",       // Ucisza ostrzeżenie Snappy (ładowanie biblioteki C++)

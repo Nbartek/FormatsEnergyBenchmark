@@ -115,4 +115,46 @@ class RaplEnergyProfileTest {
         RaplEnergyProfile profiler = new RaplEnergyProfile(missing);
         assertTrue(profiler.getDiscoveredZones().isEmpty());
     }
+
+    @Test
+    void profilerSkipsZoneWithInvalidEnergyReadingAndKeepsValidZones(@TempDir Path tempDir) throws Exception {
+        Path pkgDir = Files.createDirectory(tempDir.resolve("intel-rapl:0"));
+        Files.writeString(pkgDir.resolve("name"), "package-0\n");
+        Files.writeString(pkgDir.resolve("energy_uj"), "10000000\n");
+        Files.writeString(pkgDir.resolve("max_energy_range_uj"), "100000000\n");
+
+        Path brokenPsysDir = Files.createDirectory(tempDir.resolve("intel-rapl:1"));
+        Files.writeString(brokenPsysDir.resolve("name"), "psys\n");
+        Files.writeString(brokenPsysDir.resolve("energy_uj"), "\n");
+
+        RaplEnergyProfile profiler = new RaplEnergyProfile(tempDir);
+        assertEquals(1, profiler.getDiscoveredZones().size());
+        assertEquals("PKG", profiler.getDiscoveredZones().get(0).name);
+    }
+
+    @Test
+    void profilerAppendsRawPerIterationReadingsWhenRawCsvConfigured(@TempDir Path tempDir) throws Exception {
+        Path pkgDir = Files.createDirectory(tempDir.resolve("intel-rapl:0"));
+        Files.writeString(pkgDir.resolve("name"), "package-0\n");
+        Files.writeString(pkgDir.resolve("energy_uj"), "20000000\n");
+        Files.writeString(pkgDir.resolve("max_energy_range_uj"), "100000000\n");
+
+        Path rawCsv = tempDir.resolve("raw_iterations.csv");
+        RaplEnergyProfile profiler = new RaplEnergyProfile(tempDir, rawCsv);
+
+        profiler.beforeIteration(null, null);
+        RaplEnergyProfile.markIterationStart();
+        RaplEnergyProfile.recordInvocation();
+        RaplEnergyProfile.recordInvocation();
+        Files.writeString(pkgDir.resolve("energy_uj"), "23000000\n");
+        RaplEnergyProfile.markIterationEnd();
+        profiler.afterIteration(null, null, null);
+
+        assertTrue(Files.exists(rawCsv));
+        var lines = Files.readAllLines(rawCsv);
+        assertEquals(2, lines.size(), "Oczekiwano nagłówka i jednego wiersza iteracji");
+        assertTrue(lines.get(0).startsWith("Benchmark,Params,Iteration,Invocations,"));
+        assertTrue(lines.get(1).contains(",2,"));
+        assertTrue(lines.get(1).contains(",PKG,3.000000,1.500000,"));
+    }
 }

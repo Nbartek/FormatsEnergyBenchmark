@@ -1017,6 +1017,73 @@ def plot_metric_for_operation(
     return intersections
 
 
+def export_dataset_sizes_summary(
+    datasets_dir: Path,
+    sizes_mb: list[int],
+    output_dir: Path,
+) -> Path | None:
+    """
+    Zestawia rzeczywiste rozmiary plików oraz stopnie kompresji dla każdego formatu
+    i progu skali (pkt 13). Zapisuje wynik w <output_dir>/dataset_sizes.csv.
+    """
+    if not datasets_dir.exists() or not datasets_dir.is_dir():
+        return None
+
+    file_specs = [
+        ("CSV", "NONE", "CSV (NONE)", "data_{size}MB_NONE.csv"),
+        ("CSV", "GZIP", "CSV (GZIP)", "data_{size}MB_GZIP.csv.gz"),
+        ("JSON", "NONE", "JSON (NONE)", "data_{size}MB_NONE.json"),
+        ("JSON", "GZIP", "JSON (GZIP)", "data_{size}MB_GZIP.json.gz"),
+        ("PARQUET", "NONE", "PARQUET (NONE)", "data_{size}MB_NONE.parquet"),
+        ("PARQUET", "SNAPPY", "PARQUET (SNAPPY)", "data_{size}MB_SNAPPY.parquet"),
+    ]
+
+    rows = []
+    for size in sorted(set(sizes_mb)):
+        size_bytes_map: dict[str, int] = {}
+        for _, _, variant, pattern in file_specs:
+            fpath = datasets_dir / pattern.format(size=size)
+            if fpath.exists() and fpath.is_file():
+                size_bytes_map[variant] = fpath.stat().st_size
+
+        if not size_bytes_map:
+            continue
+
+        csv_none_bytes = size_bytes_map.get("CSV (NONE)")
+        for fmt, comp, variant, pattern in file_specs:
+            fbytes = size_bytes_map.get(variant)
+            if fbytes is None:
+                continue
+            uncomp_variant = f"{fmt} (NONE)"
+            uncomp_bytes = size_bytes_map.get(uncomp_variant)
+            ratio_vs_csv = (fbytes / csv_none_bytes) if (csv_none_bytes and csv_none_bytes > 0) else float("nan")
+            comp_ratio = (uncomp_bytes / fbytes) if (uncomp_bytes and fbytes > 0) else float("nan")
+            space_saving_pct = ((1.0 - fbytes / uncomp_bytes) * 100.0) if (uncomp_bytes and uncomp_bytes > 0) else float("nan")
+
+            rows.append(
+                {
+                    "Base_Size_MB": size,
+                    "Format": fmt,
+                    "Compression": comp,
+                    "Variant": variant,
+                    "File_Name": pattern.format(size=size),
+                    "Size_Bytes": fbytes,
+                    "Size_MiB": round(fbytes / (1024.0 * 1024.0), 3),
+                    "Size_MB_Decimal": round(fbytes / 1_000_000.0, 3),
+                    "Ratio_vs_CSV_NONE": round(ratio_vs_csv, 4) if math.isfinite(ratio_vs_csv) else np.nan,
+                    "Compression_Ratio_vs_Format_NONE": round(comp_ratio, 4) if math.isfinite(comp_ratio) else np.nan,
+                    "Space_Saving_vs_Format_NONE_Percent": round(space_saving_pct, 2) if math.isfinite(space_saving_pct) else np.nan,
+                }
+            )
+
+    if not rows:
+        return None
+
+    out_csv = output_dir / "dataset_sizes.csv"
+    pd.DataFrame(rows).to_csv(out_csv, index=False)
+    return out_csv
+
+
 def main() -> None:
     project_root = Path(__file__).resolve().parents[2]
     parser = argparse.ArgumentParser(
@@ -1102,6 +1169,15 @@ def main() -> None:
         "--relative",
         action="store_true",
         help="Skrót dla --relative-to 'CSV (NONE)' (np. do osobnej prezentacji wyników laptopa).",
+    )
+    parser.add_argument(
+        "--datasets-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Katalog z plikami zbiorów danych (do wygenerowania zestawienia rzeczywistych rozmiarów "
+            "i stopni kompresji dataset_sizes.csv — pkt 13; domyślnie <root>/datasets lub <input_dir>/datasets)."
+        ),
     )
     args = parser.parse_args()
 
@@ -1258,6 +1334,19 @@ def main() -> None:
 
     formats_found = sorted(df["Param: format"].astype(str).unique())
     sizes_found = sorted(df["Size_MB"].unique().tolist())
+
+    # Zestawienie rzeczywistych rozmiarów plików i stopni kompresji (pkt 13)
+    candidate_datasets_dirs = []
+    if args.datasets_dir is not None:
+        candidate_datasets_dirs.append(args.datasets_dir)
+    else:
+        candidate_datasets_dirs.extend([args.input.resolve().parent / "datasets", project_root / "datasets"])
+    for ddir in candidate_datasets_dirs:
+        sizes_csv = export_dataset_sizes_summary(ddir, sizes_found, args.output_dir)
+        if sizes_csv is not None:
+            print(f"Zestawienie rzeczywistych rozmiarów plików i stopni kompresji zapisano w: {sizes_csv}")
+            break
+
     print(f"Wygenerowano {generated_count} wykresów w katalogu: {args.output_dir}")
     print(f"Formaty obecne w danych: {', '.join(formats_found)} | Rozmiary [MB]: {sizes_found}")
 
